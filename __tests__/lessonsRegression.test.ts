@@ -17,7 +17,9 @@
  *   P2 #3: not testable here — package.json export `types` condition is
  *          a TypeScript resolution concern; `pnpm typecheck` is the gate.
  */
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,73 +85,42 @@ describe("lessons/write-gate (P2 #2: git commit -a detection)", () => {
     },
   };
 
-  // We cannot easily mutate the working tree from the test, so we
-  // exercise the flag-detection branch by stubbing the command. The
-  // gate's fall-through logic differs based on whether `git commit -a`
-  // is detected: with `-a`, working-tree-modified files are pulled
-  // into the candidate set; without, only the index is consulted.
-  // The important invariant: the `-a` form MUST be detected and route
-  // through `listAutoStagedFiles`. We test by command-string shape
-  // alone here — a more thorough test would need a fixture repo.
+  const cwd = mkdtempSync(resolve(tmpdir(), "write-gate-"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
 
-  it("detects --all long form", () => {
-    // We rely on the integration: with watchPaths=[".], a clean repo
-    // (no staged AND no working-tree changes) returns null. To test
-    // the detection without a fixture, we use the fact that the test
-    // execution itself is in a clean lattice checkout — usesAllFlag
-    // is exercised by side-effect through the diff command. The unit
-    // assertion below is the bare minimum: the gate is called without
-    // throwing and produces a typed result (null or {block, reason}).
-    const verdict = evaluateWriteGate({
-      command: 'git commit --all -m "msg"',
-      repoRoot,
-      config: baseConfig,
-    });
-    expect(verdict === null || typeof verdict === "object").toBe(true);
+  beforeAll(() => {
+    git("init");
+    writeFileSync(resolve(cwd, "code.js"), "original");
+    git("add", "code.js");
+    git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init");
+    writeFileSync(resolve(cwd, "code.js"), "modified");
+  });
+  afterAll(() => rmSync(cwd, { recursive: true, force: true }));
+
+  const check = (args: string) =>
+    evaluateWriteGate({ command: `git commit ${args}`, repoRoot: cwd, config: baseConfig });
+
+  it.each([
+    '-am "msg"', '-a -m "msg"', '--all -m "msg"', '-Sa -m "msg"', '-m "msg" -a',
+  ])("blocks tracked edits with %s", (args) => {
+    expect(check(args)?.block).toBe(true);
   });
 
-  it("detects -am short cluster", () => {
-    const verdict = evaluateWriteGate({
-      command: 'git commit -am "msg"',
-      repoRoot,
-      config: baseConfig,
-    });
-    expect(verdict === null || typeof verdict === "object").toBe(true);
-  });
-
-  it("detects -Sa (signed + all) cluster", () => {
-    const verdict = evaluateWriteGate({
-      command: 'git commit -Sa -m "msg"',
-      repoRoot,
-      config: baseConfig,
-    });
-    expect(verdict === null || typeof verdict === "object").toBe(true);
-  });
-
-  it("does NOT treat plain -m as auto-stage", () => {
-    const verdict = evaluateWriteGate({
-      command: 'git commit -m "msg"',
-      repoRoot,
-      config: baseConfig,
-    });
-    // No staged files in a freshly-tested checkout AND no `-a` flag
-    // means the gate short-circuits. Either null or a block is
-    // acceptable — what matters is the function doesn't throw or
-    // mis-route. Type-shape assertion only.
-    expect(verdict === null || typeof verdict === "object").toBe(true);
-  });
-
-  it("does NOT treat --amend (no `a` in long form) as auto-stage", () => {
-    const verdict = evaluateWriteGate({
-      command: "git commit --amend",
-      repoRoot,
-      config: baseConfig,
-    });
-    expect(verdict === null || typeof verdict === "object").toBe(true);
+  it.each([
+    '-m "msg"', "--amend", '-m "drop the -a flag"', "-m 'use --all here'",
+    '--message="use --all here"', '-m "msg" -- -a',
+    '-am "chore" -m "[no-decision]"', '-a -m chore --message="[no-decision]"',
+  ])("allows the commit with %s", (args) => {
+    expect(check(args)).toBeNull();
   });
 });
 
 describe("lessons/write-gate (issue #6 P2 #3: combined short-flag message)", () => {
+  it("keeps quoted flags inside their paragraph and collects later messages", () => {
+    const command = 'git commit -m "say \\"-a\\" here" --message=body -m "[no-decision]"';
+    expect(extractCommitMessage(command, repoRoot)).toBe('say "-a" here\n\nbody\n\n[no-decision]');
+  });
+
   it("extracts the message carried by a combined -am cluster", () => {
     expect(extractCommitMessage('git commit -am "[no-decision] chore"', repoRoot)).toBe(
       "[no-decision] chore",

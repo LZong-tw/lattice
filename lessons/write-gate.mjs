@@ -74,58 +74,78 @@ function listAutoStagedFiles(repoRoot) {
   }
 }
 
-/**
- * Detect `git commit -a`, `--all`, `-am`, `-Sa`, etc — any short-flag
- * cluster containing `a` or the long form `--all`. Returns true if
- * the commit would auto-stage modified tracked files.
- */
-function usesAllFlag(command) {
-  if (typeof command !== "string") return false;
-  if (/\s--all(\s|$|=)/.test(command)) return true;
-  // Short-flag clusters: any token starting with single `-` (not `--`)
-  // that contains `a`. Skip `-am` value-bearing forms by matching the
-  // flag cluster itself, not anything that comes after a space.
-  for (const token of command.split(/\s+/)) {
-    if (token.startsWith("-") && !token.startsWith("--") && /a/.test(token)) {
-      return true;
+// Keep adjacent quoted and unquoted segments in one argument, without
+// evaluating expansions or reading options from a following command.
+function commitArgs(command) {
+  const args = [];
+  let word = "";
+  let quote = "";
+  let started = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (!quote && (";&|\n".includes(ch) || (!started && ch === "#"))) break;
+    if (!quote && /\s/.test(ch)) {
+      if (started) args.push(word);
+      word = "";
+      started = false;
+      continue;
     }
+    started = true;
+    if (ch === quote) quote = "";
+    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+    else if (ch === "\\" && quote !== "'" && i + 1 < command.length &&
+             (!quote || /["\\$\x60\n]/.test(command[i + 1]))) {
+      if (command[++i] !== "\n") word += command[i];
+    } else word += ch;
   }
-  return false;
+  if (started) args.push(word);
+  return args;
 }
 
-/**
- * Best-effort extraction of the commit message from a `git commit`
- * command line. Supports:
- *   - `git commit -m "msg"`        / `git commit -m 'msg'`
- *   - `git commit -m msg`          (single-word)
- *   - `git commit --message="msg"` / `--message msg`
- *   - `git commit -F path`         → read file relative to cwd
- *   - `git commit --file=path`
- *
- * Anything else (interactive `-e`, template, amend without -m) returns
- * "" — the gate falls back to checking the staged diff only.
- */
-export function extractCommitMessage(command, repoRoot) {
-  if (typeof command !== "string") return "";
-
-  // Match `--message` or a short cluster ending in `m` (`-m`, `-am`,
-  // `-im`, `-Sam`, …) — the value-carrying `-m` must be the last letter
-  // of a combined short flag, so `-[A-Za-z]*m` captures the cluster.
-  const quoted = command.match(/(?:--message|-[A-Za-z]*m)(?:=|\s+)(['"])([\s\S]*?)\1/);
-  if (quoted) return quoted[2];
-
-  const bare = command.match(/(?:--message|-[A-Za-z]*m)(?:=|\s+)(\S+)/);
-  if (bare) return bare[1];
-
-  const fileMatch = command.match(/-(?:F|-file)(?:=|\s+)(\S+)/);
-  if (fileMatch) {
-    try {
-      return readFileSync(resolve(repoRoot, fileMatch[1]), "utf8");
-    } catch {
-      return "";
+function parseCommitOptions(command) {
+  const commit = /(?:^|\s)git\s+commit(?=\s|$)/.exec(command);
+  const args = commitArgs(commit ? command.slice(commit.index + commit[0].length) : command);
+  const messages = [];
+  let all = false;
+  let file;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--all") all = true;
+    else if (arg === "--message") messages.push(args[++i] ?? "");
+    else if (arg.startsWith("--message=")) messages.push(arg.slice(10));
+    else if (arg === "--file") file = args[++i];
+    else if (arg.startsWith("--file=")) file = arg.slice(7);
+    else if (/^--(author|date|template|reuse-message|reedit-message|fixup|squash|trailer|cleanup|pathspec-from-file)$/.test(arg)) i++;
+    else if (arg.startsWith("-") && !arg.startsWith("--")) {
+      for (let j = 1; j < arg.length; j++) {
+        const flag = arg[j];
+        if (flag === "a") all = true;
+        if ("mFCct".includes(flag)) {
+          const value = arg.slice(j + 1) || args[++i];
+          if (flag === "m") messages.push(value ?? "");
+          if (flag === "F") file = value;
+          break;
+        }
+      }
     }
   }
-  return "";
+  return { all, messages, file };
+}
+
+function commitMessage({ messages, file }, repoRoot) {
+  if (messages.length) return messages.join("\n\n");
+  if (!file) return "";
+  try {
+    return readFileSync(resolve(repoRoot, file), "utf8");
+  } catch {
+    return "";
+  }
+}
+
+export function extractCommitMessage(command, repoRoot) {
+  if (typeof command !== "string") return "";
+  return commitMessage(parseCommitOptions(command), repoRoot);
 }
 
 /**
@@ -159,7 +179,8 @@ export function evaluateWriteGate({ command, repoRoot, config }) {
   // current index) — otherwise `git commit -am "..."` bypasses the
   // gate when the user staged nothing manually.
   const checkSet = new Set(listStagedFiles(repoRoot));
-  if (usesAllFlag(command)) {
+  const options = parseCommitOptions(command);
+  if (options.all) {
     for (const file of listAutoStagedFiles(repoRoot)) checkSet.add(file);
   }
   if (checkSet.size === 0) return null;
@@ -171,7 +192,7 @@ export function evaluateWriteGate({ command, repoRoot, config }) {
   const docsTouched = candidates.some((file) => docRes.some((re) => re.test(file)));
   if (docsTouched) return null;
 
-  const message = extractCommitMessage(command, repoRoot);
+  const message = commitMessage(options, repoRoot);
   const bypassToken = config.writeGate.bypassToken || "[no-decision]";
   if (message.includes(bypassToken)) return null;
 

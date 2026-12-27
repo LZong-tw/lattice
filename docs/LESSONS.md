@@ -106,7 +106,7 @@ Example with every field populated:
 | `writeGate.enabled` | boolean | `false` | Master switch for Layer 1. |
 | `writeGate.watchPaths` | string[] (regex) | `[]` | Staged files matching any of these are considered "code that should have a lesson decision". |
 | `writeGate.requireDocsUpdate` | string[] (regex) | `["CLAUDE.md", "docs/"]` | At least one staged file must match one of these for the commit to pass. |
-| `writeGate.bypassToken` | string | `"[no-decision]"` | Substring that, when present in the commit message, bypasses the gate. |
+| `writeGate.bypassToken` | string | `"[no-decision]"` | Substring that bypasses the gate when present in any commit message paragraph, including later `-m` or `--message` arguments. |
 
 ## Recipes
 
